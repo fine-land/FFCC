@@ -333,6 +333,145 @@ uint64_t get_nic_rate(NodeContainer &n){
 			return DynamicCast<QbbNetDevice>(n.Get(i)->GetDevice(1))->GetDataRate().GetBitRate();
 }
 
+
+
+/****************************
+zzh add
+*****************************/
+
+struct FlowKey {
+        uint32_t src;
+        uint32_t dst;
+        uint32_t sport;
+        uint32_t dport;
+        bool operator==(const FlowKey& o) const {
+            return src == o.src &&
+                dst == o.dst &&
+                sport == o.sport &&
+                dport == o.dport;
+        }
+};
+
+namespace std{
+    template<>
+    struct hash<FlowKey> {
+        size_t operator()(const FlowKey& k) const {
+            return hash<uint32_t>()(k.src) ^
+                (hash<uint32_t>()(k.dst) << 1) ^
+                (hash<uint32_t>()(k.sport) << 2) ^
+                (hash<uint32_t>()(k.dport) << 3);
+        }
+    };
+}
+
+struct Phase {
+int type;
+int phase;
+};
+
+int taskNum = 2;  //AI数量，序号为0，1
+std::vector<std::vector<std::vector<FlowInput>>> flows; //最外层是task，里面一层是phase；每个phase有多个flows
+std::vector<uint64_t> intervals;  //每种AI流的间隔,这里简化成一种AI流的interval相同,ns
+/*
+有了这个，每条流结束的时候，通过key就可以知道属于哪个type的哪个phase；
+逐phase启动；
+*/
+std::unordered_map<FlowKey, Phase> flow2phase; //记录流量到AI类型和phase的映射；
+std::vector<int> phaseCur;
+std::vector<int> flowCom;   //记录每种type当前phase完成多少flow
+std::fstream pct_file;
+
+std::vector<uint64_t> lastUpdateTime;  //计算phase的完成时间
+
+/********************************
+调度类型type的AI流的nextPhase
+*********************************/
+
+void flowSend(const FlowInput& flowinput){
+   RdmaClientHelper clientHelper(3, serverAddress[flowinput.src], serverAddress[flowinput.dst], 
+	flowinput.port, flowinput.dport, flowinput.maxPacketCount,
+	has_win?(global_t==1?maxBdp:pairBdp[n.Get(flowinput.src)][n.Get(flowinput.dst)]):0, 
+	global_t==1?maxRtt:pairRtt[flowinput.src][flowinput.dst]);
+   ApplicationContainer appCon = clientHelper.Install(n.Get(flowinput.src));
+	std::cout << "flow src : " << flowinput.src << " flow dst: " << flowinput.dst
+	 << " flow port: " << flowinput.port << " flow dport: " << flowinput.dport 
+	 << " start " << std::endl;
+	   appCon.Start(Time(0));
+}
+
+
+void sendPhase(int type){
+   for(int i = 0; i < flows[type][phaseCur[type]].size(); i++){
+      flowSend(flows[type][phaseCur[type]][i]);
+   }
+}
+
+void flowinput_cb(FILE *output_file, Ptr<RdmaQueuePair> q){
+  FlowKey key {ip_to_node_id(q->sip), ip_to_node_id(q->dip), q->sport, q->dport};
+  auto it = flow2phase.find(key);
+  if(it == flow2phase.end()){
+    std::cout << ip_to_node_id(q->sip) << " " << ip_to_node_id(q->dip) << std::endl;
+    std::cout << "error, 键不存在flow2phase 中" << std::endl;
+    std::exit(1);
+  }
+  Phase ph = it->second;
+  int type = ph.type;
+  int phase = ph.phase;
+  flowCom[type]++;
+  std::cout << "type " << type << " phase " << phase << " flow " 
+  << flowCom[type] << std::endl;
+  if(flowCom[type] >= flows[type][phaseCur[type]].size()){
+    std::cout << "type " << type << " complete a phase" << std::endl;
+    pct_file << "type : " << type << " phase : " << phaseCur[type] << 
+	 " finish time : " << Simulator::Now().GetNanoSeconds() - lastUpdateTime[type] << std::endl;
+	lastUpdateTime[type] = Simulator::Now().GetNanoSeconds();
+    phaseCur[type]++;
+    flowCom[type] = 0;
+    if(phaseCur[type] >= flows[type].size()){
+      static uint8_t complete_task = 0;
+      complete_task++;
+      if(complete_task >= taskNum){
+        Simulator::Stop();
+      }
+    } else {
+	//发送这种类型的下一个phase
+	std::cout << "type : " << type << " schedule phase : " << phaseCur[type]
+	 << std::endl;
+   	Simulator::Schedule(Seconds(0), sendPhase, type);
+      }
+  }
+}
+
+
+void rdma_workload(){
+  intervals.resize(taskNum, 0);
+  phaseCur.resize(taskNum, 0);
+  flowCom.resize(taskNum, 0);
+  lastUpdateTime.resize(taskNum, 0);
+
+  for(int i = 0; i < taskNum; i++){
+	std::cout << "task : " << i << " start : " << std::endl;
+    for(size_t ph = 0; ph < flows[i].size(); ph++){
+      std::cout << "phase : " << ph << " start " << std::endl;
+	for(int k = 0; k < flows[i][ph].size(); k++){
+	//map flow to taskId, just type
+	FlowInput fi = flows[i][ph][k];
+         flow2phase[{fi.src, fi.dst, fi.port, fi.dport}] = {i, (int)ph};
+   }
+       // for(int k = 0; k < flows[i][phaseCur[i]].size(); k++)
+       // flowSend(flows[i][phaseCur[i]][k]);
+  } 
+ }
+	std::cout << "flow size is : " << flow2phase.size() << std::endl;
+	for(int i = 0; i < taskNum; i++){
+	  for(int j = 0; j < flows[i][0].size(); j++){
+	    flowSend(flows[i][0][j]);
+	}
+	}
+}
+
+
+
 int main(int argc, char *argv[])
 {
 	clock_t begint, endt;
@@ -663,6 +802,7 @@ int main(int argc, char *argv[])
 	}
 
 
+	
 	bool dynamicth = use_dynamic_pfc_threshold;
 
 	Config::SetDefault("ns3::QbbNetDevice::PauseTime", UintegerValue(pause_time));
@@ -722,6 +862,72 @@ int main(int argc, char *argv[])
 
 	InternetStackHelper internet;
 	internet.Install(n);
+
+
+/***************************************
+zzh add
+****************************************/
+#if 1
+
+pct_file.open("./mix/pct_file.txt", std::fstream::out);
+if(!pct_file.is_open()){
+  std::cout << "phase complete file open failed" << std::endl;
+  exit(1);
+}
+
+std::fstream workload;
+
+flows.resize(taskNum);
+for(int i = 0; i < taskNum; i++){
+  std::cout << "taskNum is : " << taskNum << std::endl;
+  std::string filename = "./workdir/type" + std::to_string(i) + ".txt";
+  workload.open(filename.c_str(), std::fstream::in);
+  if(!workload.is_open()){
+  std::cout << "open file: " << filename << " failed" << std::endl;
+  exit(1);
+}
+ std::string line;
+ int phase = -1;
+ while(std::getline(workload, line)){
+ if (line.empty() || line[0] == '#' || line.find("stat")!=string::npos) continue;
+ std::stringstream ss(line);
+ std::string type_str;
+ if(line.find("phase") != std::string::npos) {
+ ss >> type_str >> type_str;
+ flows[i].emplace_back(std::vector<FlowInput>{});
+ phase++;
+ continue;
+}
+ FlowInput flow;
+ ss >> type_str >> type_str;  //jump type
+ ss >> type_str >> flow.src;
+ ss >> type_str >> flow.port;
+ ss >> type_str >> flow.dst;
+ ss >> type_str >> flow.dport;
+ ss >> type_str >> type_str;  //jump priority
+ ss >> type_str >> flow.maxPacketCount;
+ flows[i][phase].emplace_back(flow);
+}
+ workload.close();
+}
+
+
+/*
+for(int i = 0; i < flows.size(); i++){
+  std::cout << "flow type : " << i << std::endl;
+  for(int j = 0; j < flows[0].size(); j++){
+  std::cout << "phase : " << j << std::endl;
+    for(int k = 0; k < flows[0][0].size(); k++){
+	std::cout << "flow : " << flows[i][j][k].src  << " " << flows[i][j][k].port 
+  << " " << flows[i][j][k].dst << "  " << flows[i][j][k].dport << " " << flows[i][j][k].maxPacketCount 
+  << std::endl; 
+} 
+} 
+}
+*/
+
+#endif
+
 
 	//
 	// Assign IP to each server
@@ -813,6 +1019,8 @@ int main(int argc, char *argv[])
 
 		// setup PFC trace
 		DynamicCast<QbbNetDevice>(d.Get(0))->TraceConnectWithoutContext("QbbPfc", MakeBoundCallback (&get_pfc, pfc_file, DynamicCast<QbbNetDevice>(d.Get(0))));
+
+		
 		DynamicCast<QbbNetDevice>(d.Get(1))->TraceConnectWithoutContext("QbbPfc", MakeBoundCallback (&get_pfc, pfc_file, DynamicCast<QbbNetDevice>(d.Get(1))));
 	}
 
@@ -890,6 +1098,11 @@ int main(int argc, char *argv[])
 			node->AggregateObject (rdma);
 			rdma->Init();
 			rdma->TraceConnectWithoutContext("QpComplete", MakeBoundCallback (qp_finish, fct_output));
+			/***********
+				phase ct
+			************/
+			FILE *pct_output = fopen("./mix/pct.txt", "w");
+			rdma->TraceConnectWithoutContext("QpComplete", MakeBoundCallback (flowinput_cb, pct_output));
 		}
 	}
 	#endif
@@ -994,7 +1207,15 @@ int main(int argc, char *argv[])
 		ReadFlowInput();
 		Simulator::Schedule(Seconds(flow_input.start_time)-Simulator::Now(), ScheduleFlowInputs);
 	}
+	
+#if 1
+/*
+zzh add
+*/
 
+	rdma_workload();
+#endif
+	
 	topof.close();
 	tracef.close();
 
