@@ -71,6 +71,10 @@ public:
 class QbbNetDevice : public PointToPointNetDevice 
 {
 public:
+//PACC
+ void SendNT(CustomHeader &ch, uint16_t tcd);
+
+public:
   static const uint32_t qCnt = 8;	// Number of queues/priorities used
 
   static TypeId GetTypeId (void);

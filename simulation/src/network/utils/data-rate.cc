@@ -271,6 +271,12 @@ DataRate& DataRate::operator+=(const DataRate& r)
 	return *this;
 };
 
+ DataRate& DataRate::operator-=(const DataRate& rhs)
+ {
+   m_bps -= rhs.m_bps;
+   return *this;
+ }
+
 double operator* (const DataRate& lhs, const Time& rhs)
 {
   return rhs.GetSeconds ()*lhs.GetBitRate ();
@@ -305,5 +311,11 @@ DataRate operator+(const DataRate& lhs, const DataRate& rhs)
 {
 	return DataRate(lhs.GetBitRate()+rhs.GetBitRate());
 };
+
+DataRate operator-(const DataRate& lhs, const DataRate& rhs)
+{
+	return DataRate(lhs.GetBitRate()-rhs.GetBitRate());
+};
+
 
 } // namespace ns3

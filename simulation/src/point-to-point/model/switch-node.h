@@ -6,6 +6,7 @@
 #include "qbb-net-device.h"
 #include "switch-mmu.h"
 #include "pint.h"
+#include "flow-key.h"
 
 namespace ns3 {
 
@@ -42,7 +43,7 @@ private:
 public:
 	Ptr<SwitchMmu> m_mmu;
 
-	static TypeId GetTypeId (void);
+	static TypeId GetTypeId (void); 
 	SwitchNode();
 	void SetEcmpSeed(uint32_t seed);
 	void AddTableEntry(Ipv4Address &dstAddr, uint32_t intf_idx);
@@ -53,6 +54,37 @@ public:
 	// for approximate calc in PINT
 	int logres_shift(int b, int l);
 	int log2apprx(int x, int b, int m, int l); // given x of at most b bits, use most significant m bits of x, calc the result in l bits
+
+
+		//PACC
+	struct entry{
+		uint64_t sip_dip_;
+		uint32_t txBytes_;
+		uint8_t Ncong_;
+		uint8_t Ncnp_;
+	};
+	//sip-dip to entry
+	//std::unordered_map<uint64_t, entry> paccTable_;
+	//port --- tables -- entry
+	std::vector<std::unordered_map<uint64_t, entry>> port2paccTable_;
+	uint64_t Qth_;    //125KB
+	uint64_t Qburst_; //4KB
+	uint64_t Bth_;    //4KB
+	double w_;        //omega,0.9
+	double beta1_;    //0.05
+	double beta2_;    //0.1
+
+	uint64_t lastUpdateTime_;  // microsecond
+
+
+	/*
+		zzh add 
+		获取流的数量
+		每个egress port一个流表
+	*/
+	uint64_t lastFlowCountUpdateTime_ = 0; // ns
+	uint64_t flowCountInterval_ = 1000000; // 1 ms
+	std::vector<std::set<AICCFlowKey>> port2FlowSet_;
 };
 
 } /* namespace ns3 */

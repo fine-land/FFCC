@@ -90,6 +90,7 @@ public:
   bool operator == (const DataRate& rhs) const;
   bool operator != (const DataRate& rhs) const;
 
+  DataRate& operator-=(const DataRate& rhs);
   DataRate& operator /=(const double& c);
   DataRate& operator +=(const DataRate& r);
 
@@ -138,6 +139,7 @@ DataRate operator/(const DataRate& d, const double& c);
 double operator/(const DataRate& lhs, const DataRate& rhs);
 
 DataRate operator+(const DataRate& lhs, const DataRate& rhs);
+DataRate operator-(const DataRate& lhs, const DataRate& rhs);
 
 } // namespace ns3
 

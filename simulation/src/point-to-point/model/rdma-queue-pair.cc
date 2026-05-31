@@ -66,6 +66,42 @@ RdmaQueuePair::RdmaQueuePair(uint16_t pg, Ipv4Address _sip, Ipv4Address _dip, ui
 
 	hpccPint.m_lastUpdateSeq = 0;
 	hpccPint.m_incStage = 0;
+
+	/*****
+	 *  zzh add
+	 */
+	aicc.m_lastUpdateSeq = 0;
+	aicc.m_delayed = false;
+	aicc.m_decStage = 0;
+	aicc.m_ai = DataRate("100Mbps");
+	aicc.m_incStage = 0;
+
+	recc.m_lastUpdateSeq4ProbePacket = 0;
+	recc.m_firstProbePacket = true;
+
+	
+	recc.m_beta = 0.5;
+	recc.m_gamma = 0.5;
+	recc.m_decmax = 0.5;
+	recc.m_sigma = 0.2;
+	recc.m_k = 2;
+	recc.m_cnt = 0;
+	recc.m_maxCnt = 20;
+	recc.m_rAi = DataRate("100Mbps");
+	recc.m_lastUpdateSeq = 0;
+	recc.m_lastReceiveProbe = 0;
+	recc.m_lastReceiveEcn = 0;
+
+	//pc4
+	pc4.m_ai = DataRate("5Mbps");
+	pc4.m_hai = DataRate("50Mbps");
+	pc4.m_beta = 0.5;
+	pc4.m_max_mdf = 0.5;
+	pc4.m_base_recorded = 0;
+	pc4.m_targetQtime = 0;
+	pc4.m_lastFlowCount = 0;
+	pc4.m_lastUpdateTime = 0;
+	pc4.m_adjustInterval = 0;
 }
 
 void RdmaQueuePair::SetSize(uint64_t size){

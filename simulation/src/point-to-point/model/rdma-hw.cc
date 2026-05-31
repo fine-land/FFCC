@@ -12,6 +12,12 @@
 #include "ppp-header.h"
 #include "qbb-header.h"
 #include "cn-header.h"
+#include "mytag.h"
+#include "flow-key.h"
+#include <cassert>
+
+#define RECC_ENABLE
+#define PC4_ENABLE
 
 namespace ns3{
 
@@ -178,6 +184,10 @@ TypeId RdmaHw::GetTypeId (void)
 	return tid;
 }
 
+uint32_t ip_to_node_id(Ipv4Address ip){
+	return (ip.Get() >> 8) & 0xffff;
+}
+
 RdmaHw::RdmaHw(){
 }
 
@@ -220,12 +230,24 @@ Ptr<RdmaQueuePair> RdmaHw::GetQp(uint32_t dip, uint16_t sport, uint16_t pg){
 		return it->second;
 	return NULL;
 }
+
+
 void RdmaHw::AddQueuePair(uint64_t size, uint16_t pg, Ipv4Address sip, Ipv4Address dip, uint16_t sport, uint16_t dport, uint32_t win, uint64_t baseRtt, Callback<void> notifyAppFinish){
 	// create qp
+	//std::cout << "add queue pair" << std::endl;
 	Ptr<RdmaQueuePair> qp = CreateObject<RdmaQueuePair>(pg, sip, dip, sport, dport);
 	qp->SetSize(size);
 	qp->SetWin(win);
 	qp->SetBaseRtt(baseRtt);
+
+	qp->pc4.m_adjustInterval = baseRtt;
+	qp->pc4.m_targetQtime = baseRtt * 2; 
+
+	/*
+
+	*/
+	this->communication_start_time_threshold = baseRtt * 5; //10 RTTs
+
 	qp->SetVarWin(m_var_win);
 	qp->SetAppNotifyCallback(notifyAppFinish);
 
@@ -242,8 +264,14 @@ void RdmaHw::AddQueuePair(uint64_t size, uint16_t pg, Ipv4Address sip, Ipv4Addre
 	if (m_cc_mode == 1){
 		qp->mlx.m_targetRate = m_bps;
 	}else if (m_cc_mode == 3){
+		/*
+			AICC zzh add
+		*/
+		qp->aicc.m_targetRate = m_bps;
+
 		qp->hp.m_curRate = m_bps;
 		if (m_multipleRate){
+
 			for (uint32_t i = 0; i < IntHeader::maxHop; i++)
 				qp->hp.hopState[i].Rc = m_bps;
 		}
@@ -253,8 +281,69 @@ void RdmaHw::AddQueuePair(uint64_t size, uint16_t pg, Ipv4Address sip, Ipv4Addre
 		qp->hpccPint.m_curRate = m_bps;
 	}
 
+	/*
+		init group info
+		disable this function
+	*/
+	if(m_cc_mode == 100){
+		//dcqcn use groups
+	FlowKeyType fkey{ip_to_node_id(sip), ip_to_node_id(dip), sport, dport};
+	auto it = m_lastSendRate.find(fkey);
+	if (it == m_lastSendRate.end()){
+		//std::cout << "Init flow key: " << fkey.src << "->" << fkey.dst << " sport:" << fkey.sport << " dport:" << fkey.dport << std::endl;
+	} else {
+		DataRate lastRate = it->second.rate;
+		//std::cout << qp->m_rate.GetBitRate() / 1e6 << "Mbps vs " << lastRate.GetBitRate() / 1e6 << "Mbps" << std::endl;
+		if(lastRate.GetBitRate() < qp->m_rate.GetBitRate()){
+			qp->m_rate = lastRate;
+			//std::cout << "Flow key found: " << fkey.src << "->" << fkey.dst << " sport:" << fkey.sport << " dport:" << fkey.dport << " set rate to " << lastRate.GetBitRate() / 1e6 << "Mbps" << std::endl;
+		}
+	}
+}
+
+	//stop new flows
+	/*
+		如果没到stop time，那么停止新流进入网络；
+	*/
+	if(Simulator::Now().GetNanoSeconds() < stop_time && stop_time != 0){
+		std::cout << "Simulation stopped, no new QP is allowed to create." << std::endl;
+		uint64_t intervalNano = stop_time - Simulator::Now().GetNanoSeconds();
+		Simulator::Schedule(NanoSeconds(intervalNano), &RdmaHw::AICC_addQueuePair, this, nic_idx, qp); // after stop time + 1ms
+		return;
+	}
+	
+
 	// Notify Nic
 	m_nic[nic_idx].dev->NewQp(qp);
+
+	/*
+		0 -> 1 的流量
+	*/
+	bool print = (ip_to_node_id(qp->sip) == 0 && ip_to_node_id(dip) == 4 && qp->m_size == 3000000);
+	if(print){
+	 Simulator::Schedule(NanoSeconds(0), &RdmaHw::AICC_printRateGbps, this, qp, 10000);
+	}
+
+	std::cout << "QP created at time " << Simulator::Now().GetSeconds() << "s, src: " << ip_to_node_id(qp->sip) << " dst: " << ip_to_node_id(dip) << " size: " << qp->m_size << " bytes, init rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps" << std::endl;
+
+	/*
+		RECC 
+		原本是timely
+	*/
+#ifdef RECC_ENABLE
+	if(m_cc_mode == 7){
+		qp->recc.m_rttLow = qp->m_baseRtt * (1 + qp->recc.m_sigma);
+		qp->recc.m_rttTarget = qp->recc.m_rttLow * (1 + qp->recc.m_k * qp->recc.m_sigma);
+		qp->recc.m_updateInterval = 4 * qp->m_baseRtt;
+		qp->recc.m_ecnUpdateInterval = qp->m_baseRtt; //ecn包的更新间隔设为1个baseRtt
+
+		std::cout << "init rate : " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps" << std::endl;
+		qp->recc.m_targetRate = qp->m_rate;
+
+		Simulator::Schedule(Seconds(0), &RdmaHw::RECC_ProbePacket, this, qp);
+	}
+#endif
+
 }
 
 void RdmaHw::DeleteQueuePair(Ptr<RdmaQueuePair> qp){
@@ -303,6 +392,7 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 
 	// TODO find corresponding rx queue pair
 	Ptr<RdmaRxQueuePair> rxQp = GetRxQp(ch.dip, ch.sip, ch.udp.dport, ch.udp.sport, ch.udp.pg, true);
+
 	if (ecnbits != 0){
 		rxQp->m_ecn_source.ecnbits |= ecnbits;
 		rxQp->m_ecn_source.qfb++;
@@ -310,7 +400,23 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 	rxQp->m_ecn_source.total++;
 	rxQp->m_milestone_rx = m_ack_interval;
 
+	/* zzh add */
+	MyTag tag;
+	p->PeekPacketTag(tag);
+	uint64_t pc4_ts = tag.GetTimestamp();
+#ifdef RECC_ENABLE
+	bool recc = false;
+	if(tag.GetType() == 1){
+		// std::cout << "RECC probe packet received at node " << m_node->GetId() << std::endl;
+		recc = true;
+		// return 0;
+	}
+#endif
+
 	int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size);
+	if(recc){
+		x = 1;
+	}
 	if (x == 1 || x == 2){ //generate ACK or NACK
 		qbbHeader seqh;
 		seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
@@ -322,6 +428,17 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 			seqh.SetCnp();
 
 		Ptr<Packet> newp = Create<Packet>(std::max(60-14-20-(int)seqh.GetSerializedSize(), 0));
+		/* zzh add */
+
+		if(recc){
+			//std::cout << "add RECC tag when send ack at node " << m_node->GetId() << std::endl;
+			tag.SetType(1);
+		}
+
+		// PC4
+		tag.SetTimestamp(Simulator::Now().GetNanoSeconds() - pc4_ts);
+
+		newp->AddPacketTag(tag);
 		newp->AddHeader(seqh);
 
 		Ipv4Header head;	// Prepare IPv4 header
@@ -398,6 +515,51 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 		return 0;
 	}
 
+	/*
+		zzh add
+		detect new communication
+		aicc 复用hpcc
+	*/
+	/*
+	if(m_cc_mode == 3){
+		uint64_t now = Simulator::Now().GetNanoSeconds();
+		if (now - last_received_ack_time > communication_start_time_threshold){
+			if(last_received_ack_time == 0){
+			//std::cout << ip_to_node_id(qp->sip) << " new communication [" << phase++ << "] started\n";
+			//std::cout << "start time is " << now - qp->m_baseRtt << std::endl;
+			//std::cout << "intervals is " << qp->m_baseRtt * 5 << std::endl;
+			}
+			else{
+			//std::cout << ip_to_node_id(qp->sip) << " new communication [" << phase++ << "] started\n";
+			//std::cout << "start time is " << now - qp->m_baseRtt << std::endl;
+			//std::cout << "intervals is " << now - last_received_ack_time << std::endl;
+			}
+		} 
+		last_received_ack_time = now;
+	}
+	*/
+
+	MyTag tag;
+	p->PeekPacketTag(tag);
+
+#ifdef RECC_ENABLE
+	bool recc = false;
+	if (tag.GetType() == 7){
+		if(qp->recc.m_lastUpdateSeq4ProbePacket < ch.ack.seq){
+			qp->recc.m_lastUpdateSeq4ProbePacket = ch.ack.seq;
+			// std::cout << "recc seq is : " << ch.ack.seq 
+			// << " lastupdate seq is : " << qp->recc.m_lastUpdateSeq4ProbePacket << std::endl;
+			uint64_t now = Simulator::Now().GetNanoSeconds();
+			uint64_t rtt = now - ch.ack.ih.ts;
+			// std::cout << "RECC ack received at node " << m_node->GetId() << " , rtt: " << rtt 
+			// << " ns, and basertt is " << qp->m_baseRtt <<  std::endl;
+			recc = true;
+			// return 0;
+		}
+	}	
+#endif
+
+
 	uint32_t nic_idx = GetNicIdxOfQp(qp);
 	Ptr<QbbNetDevice> dev = m_nic[nic_idx].dev;
 	if (m_ack_interval == 0)
@@ -410,6 +572,8 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 			qp->Acknowledge(goback_seq);
 		}
 		if (qp->IsFinished()){
+			FlowKeyType key{ip_to_node_id(qp->sip), ip_to_node_id(qp->dip), qp->sport, qp->dport};
+			m_lastSendRate[key].rate = qp->m_rate;
 			QpComplete(qp);
 		}
 	}
@@ -420,13 +584,43 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 	if (cnp){
 		if (m_cc_mode == 1){ // mlx version
 			cnp_received_mlx(qp);
+		} else if(m_cc_mode == 100){
+			//recc
+			/*
+				RECC三种控速
+				1，收到ecn，降速为1/2；
+				2，probe包超过4个baseRtt没有收到，降速1/2；
+				3，probe包收到后，根据rtt调整速率。
+
+				一旦收到ecn，直接降速，返回；
+			*/
+		uint64_t now = Simulator::Now().GetNanoSeconds();
+			if(now - qp->recc.m_lastReceiveEcn > qp->recc.m_ecnUpdateInterval){
+				qp->recc.m_lastReceiveEcn = now;
+				qp->m_rate = std::max(m_minRate, qp->m_rate / 2);
+				std::cout << "RECC CNP received, rate reduced to " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps at node " << m_node->GetId() << std::endl;
+				dev->TriggerTransmit();
+				return 0;
+			}
 		} 
 	}
 
 	if (m_cc_mode == 3){
-		HandleAckHp(qp, p, ch);
+		 HandleAckHp(qp, p, ch);
+		// AICC_handleAck(qp, p, ch);
+		// AICC_handleAckWrapper(qp, p, ch);
+		// PC4_HandleAck(qp, p, ch);
 	}else if (m_cc_mode == 7){
-		HandleAckTimely(qp, p, ch);
+		// PC4_HandleAck(qp, p, ch);
+		 HandleAckTimely(qp, p, ch);
+		// AICC_handleAck(qp, p, ch);
+		// AICC_handleAckWrapper(qp, p, ch);
+		
+		// if(recc)
+		//  RECC_HandleProbe(qp, p, ch);
+		// else
+		//  RECC_HandleAck(qp, p, ch);
+		
 	}else if (m_cc_mode == 8){
 		HandleAckDctcp(qp, p, ch);
 	}else if (m_cc_mode == 10){
@@ -584,6 +778,18 @@ Ptr<Packet> RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp){
 }
 
 void RdmaHw::PktSent(Ptr<RdmaQueuePair> qp, Ptr<Packet> pkt, Time interframeGap){
+
+	/*
+		zzh add
+	*/
+	MyTag tag;
+	tag.SetFlowCount(1);
+	tag.SetSport(qp->sport);
+	tag.SetDport(qp->dport);
+	tag.SetTimestamp(Simulator::Now().GetNanoSeconds());
+
+	pkt->AddPacketTag(tag);
+
 	qp->lastPktSize = pkt->GetSize();
 	UpdateNextAvail(qp, interframeGap, pkt->GetSize());
 }
@@ -665,7 +871,23 @@ void RdmaHw::CheckRateDecreaseMlx(Ptr<RdmaQueuePair> q){
 		}
 		if (clamp)
 			q->mlx.m_targetRate = q->m_rate;
-		q->m_rate = std::max(m_minRate, q->m_rate * (1 - q->mlx.m_alpha / 2));
+			/*
+				get a rate
+				zzh add
+				ratio 越大，降速越少; 1-a/2 越大
+			*/
+		uint64_t remain_bytes = q->m_size - q->snd_una;
+		double ratio = (double)remain_bytes / (double)(q->m_size);
+		
+		static int count = 0;
+		//if(count++ % 10 == 0){
+				std::cout << "q->snd_una : " <<q->snd_una << std::endl;
+				std::cout << "q->snd_nxt : " << q->snd_nxt << " q->m_size : " << q->m_size << "remain_bytes : " << 
+				remain_bytes << " ratio : " << ratio << std::endl;
+		//}
+	
+		q->m_rate = std::max(m_minRate, q->m_rate * (1 - q->mlx.m_alpha / 2 * ratio));
+		//q->m_rate = std::max(m_minRate, q->m_rate * (1 - q->mlx.m_alpha / 2));
 		// reset rate increase related things
 		q->mlx.m_rpTimeStage = 0;
 		q->mlx.m_decrease_cnp_arrived = false;
@@ -713,7 +935,20 @@ void RdmaHw::ActiveIncreaseMlx(Ptr<RdmaQueuePair> q){
 	uint32_t nic_idx = GetNicIdxOfQp(q);
 	Ptr<QbbNetDevice> dev = m_nic[nic_idx].dev;
 	// increate rate
-	q->mlx.m_targetRate += m_rai;
+	/*
+		zzh add
+	*/
+	
+	uint64_t remain_bytes = q->m_size - q->snd_una;
+	double ratio = (double)remain_bytes / (double)(q->m_size);
+	q->mlx.m_targetRate = q->mlx.m_targetRate + m_rai*(2-ratio);
+
+	static uint64_t count = 0;
+	if(count++ % 10 == 0){
+		std::cout << "ratio active: " << ratio << std::endl;
+	}
+
+	//q->mlx.m_targetRate += m_rai;
 	if (q->mlx.m_targetRate > dev->GetDataRate())
 		q->mlx.m_targetRate = dev->GetDataRate();
 	q->m_rate = (q->m_rate / 2) + (q->mlx.m_targetRate / 2);
@@ -931,7 +1166,16 @@ void RdmaHw::HandleAckTimely(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader 
 }
 void RdmaHw::UpdateRateTimely(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch, bool us){
 	uint32_t next_seq = qp->snd_nxt;
+
+	std::cout << "now, ch.ack.ih.ts: " << Simulator::Now().GetTimeStep()<< " " << ch.ack.ih.ts << std::endl;
+
+	/*
+		module: 剩余流量小于5%，或者10K字节，则抑制新流进入网络
+	*/
+
+
 	uint64_t rtt = Simulator::Now().GetTimeStep() - ch.ack.ih.ts;
+
 	bool print = !us;
 	if (qp->tmly.m_lastUpdateSeq != 0){ // not first RTT
 		int64_t new_rtt_diff = (int64_t)rtt - (int64_t)qp->tmly.lastRtt;
@@ -1101,6 +1345,252 @@ void RdmaHw::UpdateRateHpPint(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader
                                qp->hpccPint.m_lastUpdateSeq = next_seq; //+ rand() % 2 * m_mtu;
                }
        }
+}
+
+
+
+/*****************************
+ * zzh add
+ *****************************/
+
+ void RdmaHw::AICC_test(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch){
+	uint32_t ack_seq = ch.ack.seq;
+	// update rate
+	if (ack_seq > qp->tmly.m_lastUpdateSeq){ // if full RTT feedback is ready, do full update
+		UpdateRateTimely(qp, p, ch, false);
+	}else{ // do fast react
+		FastReactTimely(qp, p, ch);
+	}
+ }
+
+ void RdmaHw::AICC_handleAckWrapper(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch){
+		uint32_t ack_seq = ch.ack.seq;
+       // update rate
+       if (ack_seq > qp->aicc.m_lastUpdateSeq){ // if full RTT feedback is ready, do full update
+               AICC_handleAck(qp, p, ch);
+       }
+ }
+void RdmaHw::AICC_handleAck(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch){
+	uint32_t next_seq = qp->snd_nxt;
+       if (qp->aicc.m_lastUpdateSeq == 0){ // first RTT
+               qp->aicc.m_lastUpdateSeq = next_seq;
+       } else {
+	uint64_t now = Simulator::Now().GetNanoSeconds();
+	if (now - last_received_ack_time > communication_start_time_threshold){
+		if(last_received_ack_time == 0){
+			std::cout << ip_to_node_id(qp->sip) << " first communication started\n";
+			std::cout << "start time is " << now - qp->m_baseRtt << std::endl;
+			std::cout << "intervals is " << now - last_received_ack_time << std::endl;
+		} else {
+			std::cout << ip_to_node_id(qp->sip) << " new communication [" << phase++ << "] started\n";
+			std::cout << "start time is " << now - qp->m_baseRtt << std::endl;
+			std::cout << "intervals is " << now - last_received_ack_time << std::endl;
+		}
+	}
+}
+}
+
+OutputStreamRAII output{"/home/zzh/PACC/simulation/rate.txt"};
+void RdmaHw::AICC_printRateGbps(Ptr<RdmaQueuePair> qp, uint64_t interval){ 
+
+	output.GetStream() << Simulator::Now().GetTimeStep() << " qp(" << qp->sip  << "," << qp->dip  << ","
+	<< qp->sport << "," << qp->dport << ") rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+	Simulator::Schedule(NanoSeconds(interval), &RdmaHw::AICC_printRateGbps, this, qp, interval);
+}
+
+
+void RdmaHw::AICC_addQueuePair(uint32_t nic_idx, Ptr<RdmaQueuePair> qp){
+	m_nic[nic_idx].dev->NewQp(qp);
+}
+/**
+ *   zzh add
+ *  每个ack都针对rtt进行微小调整；只有流数量变化再平分带宽？
+ */
+
+
+	/*
+		RECC functions
+	*/
+void RdmaHw::RECC_ProbePacket(Ptr<RdmaQueuePair> qp){
+	// std::cout << Simulator::Now().GetTimeStep() << " RECC_ProbePacket for qp(" << qp->sip  << "," << qp->dip  << ","
+	// << qp->sport << "," << qp->dport << ")\n";
+	if (qp == NULL || qp->IsFinished())
+		return;
+
+	Ptr<Packet> probe = Create<Packet>(0);
+
+	SeqTsHeader seqTs;
+	seqTs.SetSeq(qp->snd_una);
+	seqTs.SetPG(qp->m_pg);
+	probe->AddHeader(seqTs);
+
+	UdpHeader udpHeader;
+	udpHeader.SetSourcePort(qp->sport);
+	udpHeader.SetDestinationPort(qp->dport);
+	probe->AddHeader(udpHeader);
+
+	Ipv4Header ipHeader;
+	ipHeader.SetSource(qp->sip);
+	ipHeader.SetDestination(qp->dip);
+	ipHeader.SetProtocol(0x11);
+	ipHeader.SetPayloadSize(probe->GetSize());
+	ipHeader.SetTtl(64);
+	ipHeader.SetIdentification(qp->m_ipid++);
+	probe->AddHeader(ipHeader);
+
+	AddHeader(probe, 0x800);
+
+	MyTag tag;
+	tag.SetFlowCount(1);
+	tag.SetSport(qp->sport);
+	tag.SetDport(qp->dport);
+	tag.SetType(1);
+	probe->AddPacketTag(tag);
+
+	uint32_t nic_idx = GetNicIdxOfQp(qp);
+	Ptr<QbbNetDevice> dev = m_nic[nic_idx].dev;
+	if (dev == NULL)
+		return;
+	dev->RdmaEnqueueHighPrioQ(probe);
+	dev->TriggerTransmit();
+
+	uint64_t intervalNs = qp->m_baseRtt > 0 ? qp->m_baseRtt : 4000;
+	Simulator::Schedule(NanoSeconds(intervalNs), &RdmaHw::RECC_ProbePacket, this, qp);
+}
+	
+
+void RdmaHw::RECC_HandleProbe(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch){
+	std::cout << "node, func : " << m_node->GetId() << ", RECC_HandleProbe\n";
+	uint64_t rtt = Simulator::Now().GetNanoSeconds() - ch.ack.ih.ts;
+
+	//抑制ecn更新
+	qp->recc.m_lastReceiveEcn = Simulator::Now().GetNanoSeconds();
+	//抑制4*baseRtt更新时间
+	qp->recc.m_lastReceiveProbe = Simulator::Now().GetNanoSeconds();
+
+
+	qp->recc.m_hbsThreshold = qp->snd_nxt - qp->recc.m_lastUpdateSeq;
+	std::cout << " rtt: " << rtt << " ns, hbsThreshold: " << qp->recc.m_hbsThreshold << " bytes\n";
+	qp->recc.m_lastUpdateSeq = qp->snd_nxt;
+	std::cout << "qp->recc.m_lastUpdateSeq : "<< qp->recc.m_lastUpdateSeq << std::endl;
+	auto HBS = [&](){
+		bool can_increase;
+		//nanoseconds * bps / 1e9 / 8 == bytes
+		double currentBytes = qp->recc.m_gamma * rtt * qp->recc.m_targetRate.GetBitRate() / 1e9 / 8;
+		// std::cout << " currentBytes : " << currentBytes << " bytes\n";
+		if(currentBytes > qp->recc.m_hbsThreshold){
+			can_increase = false;
+		} else {
+			can_increase = true;
+		}
+		return can_increase;
+	};
+
+	std::cout << "rttlow, rtttarget: " << qp->recc.m_rttLow << ", " << qp->recc.m_rttTarget << "\n";
+	bool can_increase = HBS();
+	if(rtt < qp->recc.m_rttLow){
+		if(can_increase){
+
+			std::cout << "can_increase true, rtt < rttLow, old rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+
+			qp->recc.m_targetRate = qp->recc.m_targetRate + qp->recc.m_rAi * qp->recc.m_cnt;
+			qp->m_rate = 0.5 * qp->recc.m_targetRate + 0.5 * qp->m_rate;
+			qp->recc.m_cnt++;
+
+			std::cout << "can_increase true, rtt < rttLow, new rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+		}
+	} else if (qp->recc.m_rttLow <= rtt && rtt <= qp->recc.m_rttTarget){
+			if(can_increase){
+			std::cout << "can_increase true, rtt >= rttLow, old rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+
+			qp->recc.m_targetRate = qp->recc.m_targetRate + qp->recc.m_rAi;
+			qp->m_rate = 0.5 * qp->recc.m_targetRate + 0.5 * qp->m_rate;
+			qp->recc.m_cnt++;
+
+			std::cout << "can_increase true, rtt >= rttLow, new rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+
+			}
+		} else {
+			std::cout << "can_increase false, rtt > rttTarget, old rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+
+			double dec = 1 - qp->recc.m_beta * (rtt - qp->recc.m_rttTarget) / rtt;
+			double decpecent = std::max(qp->recc.m_decmax, dec);
+			std::cout << " dec: " << dec << ", decpecent: " << decpecent << "\n";
+			qp->recc.m_targetRate = qp->m_rate;
+			qp->m_rate = qp->m_rate * decpecent;
+			qp->recc.m_cnt = 1;
+
+			std::cout << "can_increase false, rtt > rttTarget, new rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+		}
+		
+		qp->m_rate = std::min(qp->m_max_rate, qp->m_rate);
+}
+
+
+void RdmaHw::RECC_HandleAck(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch){
+	uint64_t now = Simulator::Now().GetNanoSeconds();
+	if(qp->recc.m_firstProbePacket){
+		/*
+			第一次启动时，不探测包，只更新时间戳
+		*/
+		qp->recc.m_firstProbePacket = false;
+		qp->recc.m_lastReceiveProbe = now;
+		return ;
+	}
+
+	uint32_t ack_seq = ch.ack.seq;
+	// update rate
+	
+	if(now - qp->recc.m_lastReceiveProbe > qp->recc.m_updateInterval){
+		qp->recc.m_cnt = 1;
+		qp->m_rate = std::max(m_minRate, qp->m_rate * qp->recc.m_decmax);
+		qp->recc.m_lastReceiveProbe = now;
+
+		std::cout << "node, func : " << m_node->GetId() << ", RECC_HandleAck no probe received for a while, decrease rate to "
+		<< qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+	}
+}
+
+
+void RdmaHw::PC4_HandleAck(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch){
+	MyTag tag;
+	p->PeekPacketTag(tag);
+	uint64_t one_way_delay = tag.GetTimestamp();
+	uint32_t flow_count = tag.GetFlowCount();
+	if(flow_count != qp->pc4.m_lastFlowCount){
+		qp->pc4.m_lastFlowCount = flow_count;
+		qp->m_rate = qp->m_max_rate / flow_count;
+		
+		std::cout << "node, func : " << m_node->GetId() << ", PC4_HandleAck flow count changed, new flow count: " << flow_count
+		<< ", new rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps\n";
+
+		qp->pc4.m_lastUpdateTime = Simulator::Now().GetNanoSeconds();
+	} else{
+		if(Simulator::Now().GetNanoSeconds() - qp->pc4.m_lastUpdateTime > qp->pc4.m_adjustInterval){
+			{
+				//calculate rate
+				if(one_way_delay == 0){
+				std::cout << "[adjust]hai: qp->m_rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps, one_way_delay: " << one_way_delay << " ns\n";
+					qp->m_rate = qp->m_rate + qp->pc4.m_hai;
+				} else if(one_way_delay > 0 && one_way_delay <= qp->pc4.m_targetQtime){
+					std::cout << "[adjust]ai: qp->m_rate: " << qp->m_rate.GetBitRate() * 1e-9 << " Gbps, one_way_delay: " << one_way_delay << " ns\n";
+
+					qp->m_rate = qp->m_rate + qp->pc4.m_ai;
+				} else {
+					assert(one_way_delay > qp->pc4.m_targetQtime);
+					double ratio = 1.0*(one_way_delay - qp->pc4.m_targetQtime)/(one_way_delay+qp->m_baseRtt);
+					assert(ratio > 0 && ratio < 1);
+					double decpercent = std::max(1-qp->pc4.m_max_mdf, 1 - qp->pc4.m_beta * ratio);
+					qp->m_rate = qp->m_rate * decpercent;
+
+					std::cout << "[adjust]mdf: qp->m_rate: " << qp->m_rate.GetBitRate() * 1e-9 << 
+					" Gbps, one_way_delay: " << one_way_delay << " ns, ratio: " << ratio << 
+					", decpercent: " << decpercent << "\n";
+				}
+			}
+			qp->pc4.m_lastUpdateTime = Simulator::Now().GetNanoSeconds();
+		}
+	}
 }
 
 }

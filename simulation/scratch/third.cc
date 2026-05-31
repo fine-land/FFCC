@@ -79,7 +79,7 @@ uint32_t enable_trace = 1;
 uint32_t buffer_size = 16;
 
 uint32_t qlen_dump_interval = 100000000, qlen_mon_interval = 100;
-uint64_t qlen_mon_start = 2000000000, qlen_mon_end = 2100000000;
+uint64_t qlen_mon_start = 2000000000, qlen_mon_end = 2000100000;
 string qlen_mon_file;
 
 unordered_map<uint64_t, uint32_t> rate2kmax, rate2kmin;
@@ -344,11 +344,13 @@ struct FlowKey {
         uint32_t dst;
         uint32_t sport;
         uint32_t dport;
+		//uint32_t phase;
         bool operator==(const FlowKey& o) const {
             return src == o.src &&
                 dst == o.dst &&
                 sport == o.sport &&
                 dport == o.dport;
+				//phase == o.phase;
         }
 };
 
@@ -360,6 +362,7 @@ namespace std{
                 (hash<uint32_t>()(k.dst) << 1) ^
                 (hash<uint32_t>()(k.sport) << 2) ^
                 (hash<uint32_t>()(k.dport) << 3);
+				//(hash<uint32_t>()(k.phase) << 4);
         }
     };
 }
@@ -372,6 +375,7 @@ int phase;
 int taskNum = 2;  //AI数量，序号为0，1
 std::vector<std::vector<std::vector<FlowInput>>> flows; //最外层是task，里面一层是phase；每个phase有多个flows
 std::vector<uint64_t> intervals;  //每种AI流的间隔,这里简化成一种AI流的interval相同,ns
+std::unordered_map<int, std::vector<uint64_t>> type2intervals; //记录每种type的各phase间隔
 /*
 有了这个，每条流结束的时候，通过key就可以知道属于哪个type的哪个phase；
 逐phase启动；
@@ -383,11 +387,21 @@ std::fstream pct_file;
 
 std::vector<uint64_t> lastUpdateTime;  //计算phase的完成时间
 
+/*
+	下面的参数用来统计iteration时间
+*/
+std::vector<int> phasePerIteration;   // 每种AI流一个；代表每个iteration包含的phase数量
+std::vector<int> currentPhaseInIteration; //记录每种AI流当前iteration的phase位置
+std::vector<uint64_t> iterationStartTime; //记录每种AI流当前iteration的开始时间
+std::vector<int> iterationCount; //记录每种AI流当前iteration数量
 /********************************
 调度类型type的AI流的nextPhase
 *********************************/
 
 void flowSend(const FlowInput& flowinput){
+	if(flowinput.port == 10000){
+		return;
+	}
    RdmaClientHelper clientHelper(3, serverAddress[flowinput.src], serverAddress[flowinput.dst], 
 	flowinput.port, flowinput.dport, flowinput.maxPacketCount,
 	has_win?(global_t==1?maxBdp:pairBdp[n.Get(flowinput.src)][n.Get(flowinput.dst)]):0, 
@@ -407,12 +421,14 @@ void sendPhase(int type){
 }
 
 void flowinput_cb(FILE *output_file, Ptr<RdmaQueuePair> q){
+  std::cout <<"flow finished " << ip_to_node_id(q->sip) << " " << ip_to_node_id(q->dip) << " " << q->sport << " " << q->dport << std::endl;
   FlowKey key {ip_to_node_id(q->sip), ip_to_node_id(q->dip), q->sport, q->dport};
   auto it = flow2phase.find(key);
   if(it == flow2phase.end()){
-    std::cout << ip_to_node_id(q->sip) << " " << ip_to_node_id(q->dip) << std::endl;
+    std::cout << ip_to_node_id(q->sip) << " " << ip_to_node_id(q->dip) << " " << q->sport << " " << q->dport << std::endl;
     std::cout << "error, 键不存在flow2phase 中" << std::endl;
-    std::exit(1);
+    //std::exit(1);
+	return ;
   }
   Phase ph = it->second;
   int type = ph.type;
@@ -427,7 +443,23 @@ void flowinput_cb(FILE *output_file, Ptr<RdmaQueuePair> q){
 	lastUpdateTime[type] = Simulator::Now().GetNanoSeconds();
     phaseCur[type]++;
     flowCom[type] = 0;
+
+	/*
+		统计iterations时间
+	*/
+	currentPhaseInIteration[type]++;
+	if(currentPhaseInIteration[type] >= phasePerIteration[type]){
+		currentPhaseInIteration[type] = 0;
+		uint64_t iterationTime = Simulator::Now().GetNanoSeconds() - iterationStartTime[type];
+		pct_file << "type : " << type << " iteration" << iterationCount[type] <<  " complete , time : " << iterationTime << std::endl;
+		pct_file << "start at : " << iterationStartTime[type] << "ns " << " end at : " << Simulator::Now().GetNanoSeconds() << "ns" << std::endl;
+		
+		iterationCount[type]++;
+		iterationStartTime[type] = Simulator::Now().GetNanoSeconds() + intervals[type];
+	}
+
     if(phaseCur[type] >= flows[type].size()){
+	  pct_file << "type : " << type << " all phases complete at time : " << Simulator::Now().GetNanoSeconds()  - 2000000000 << std::endl;
       static uint8_t complete_task = 0;
       complete_task++;
       if(complete_task >= taskNum){
@@ -437,7 +469,10 @@ void flowinput_cb(FILE *output_file, Ptr<RdmaQueuePair> q){
 	//发送这种类型的下一个phase
 	std::cout << "type : " << type << " schedule phase : " << phaseCur[type]
 	 << std::endl;
-   	Simulator::Schedule(Seconds(0), sendPhase, type);
+	 /*
+		phase之间进行间隔发送
+	 */
+   	Simulator::Schedule(/* Seconds(0) */ NanoSeconds(intervals[type]), sendPhase, type);
       }
   }
 }
@@ -447,12 +482,26 @@ void rdma_workload(){
   intervals.resize(taskNum, 0);
   phaseCur.resize(taskNum, 0);
   flowCom.resize(taskNum, 0);
-  lastUpdateTime.resize(taskNum, 0);
+  lastUpdateTime.resize(taskNum, 2000000000);
+  phasePerIteration.resize(taskNum, 0);
+  currentPhaseInIteration.resize(taskNum, 0);
+  iterationStartTime.resize(taskNum, 0);
+  iterationCount.resize(taskNum, 0);
+  /*
+		这个intervals这里太简单了，暂且的使用方式：
+		intervals[i]代表第i种AI流的各phase间隔都相同；
+  */
+	// intervals[0] = 5000000; //AI流的phase间隔, 5ms	
+	// intervals[1] = 5000000; //AI流的phase间隔, 5ms
+	intervals[0] = 0;
+	intervals[1] = 0;
+	phasePerIteration[0] = 2;
+	phasePerIteration[1] = 2;
 
   for(int i = 0; i < taskNum; i++){
-	std::cout << "task : " << i << " start : " << std::endl;
+	std::cout << "task : " << i << " marked : " << std::endl;
     for(size_t ph = 0; ph < flows[i].size(); ph++){
-      std::cout << "phase : " << ph << " start " << std::endl;
+      std::cout << "\tphase : " << ph << " marked " << std::endl;
 	for(int k = 0; k < flows[i][ph].size(); k++){
 	//map flow to taskId, just type
 	FlowInput fi = flows[i][ph][k];
@@ -463,11 +512,24 @@ void rdma_workload(){
   } 
  }
 	std::cout << "flow size is : " << flow2phase.size() << std::endl;
+	//modify
+	/*
 	for(int i = 0; i < taskNum; i++){
 	  for(int j = 0; j < flows[i][0].size(); j++){
-	    flowSend(flows[i][0][j]);
+	    //flowSend(flows[i][0][j]);
+		std::cout << "schedule task : " << i << " first phase count : " << flows[i][0].size() << std::endl;
+		std::cout << "schedule task : " << i << " first phase flow : " << j << std::endl;
+		Simulator::Schedule(Seconds(2), flowSend, flows[i][0][j]);
+	  }
+	  break;
 	}
-	}
+	  */
+ 	
+	 iterationStartTime[0] = 2000000000;
+	 iterationStartTime[1] = 2002000000;
+
+	 Simulator::Schedule(NanoSeconds(2000000000), sendPhase, 0);
+	 Simulator::Schedule(NanoSeconds(2002000000), sendPhase, 1);
 }
 
 
@@ -869,62 +931,62 @@ zzh add
 ****************************************/
 #if 1
 
-pct_file.open("./mix/pct_file.txt", std::fstream::out);
-if(!pct_file.is_open()){
-  std::cout << "phase complete file open failed" << std::endl;
-  exit(1);
+	pct_file.open("./mix/pct_file.txt", std::fstream::out);
+	if(!pct_file.is_open()){
+	std::cout << "phase complete file open failed" << std::endl;
+	exit(1);
+	}
+
+	std::fstream workload;
+
+	flows.resize(taskNum);
+	for(int i = 0; i < taskNum; i++){
+	std::cout << "taskNum is : " << taskNum << std::endl;
+	std::string filename = "./workdir/type" + std::to_string(i) + ".txt";
+	workload.open(filename.c_str(), std::fstream::in);
+	if(!workload.is_open()){
+	std::cout << "open file: " << filename << " failed" << std::endl;
+	exit(1);
+	}
+	std::string line;
+	int phase = -1;
+	while(std::getline(workload, line)){
+	if (line.empty() || line[0] == '#' || line.find("stat")!=string::npos) continue;
+	std::stringstream ss(line);
+	std::string type_str;
+	if(line.find("phase") != std::string::npos) {
+	ss >> type_str >> type_str;
+	flows[i].emplace_back(std::vector<FlowInput>{});
+	phase++;
+	continue;
+	}
+	FlowInput flow;
+	ss >> type_str >> type_str;  //jump type
+	ss >> type_str >> flow.src;
+	ss >> type_str >> flow.port;
+	ss >> type_str >> flow.dst;
+	ss >> type_str >> flow.dport;
+	ss >> type_str >> type_str;  //jump priority
+	ss >> type_str >> flow.maxPacketCount;
+	flows[i][phase].emplace_back(flow);
+	}
+	workload.close();
 }
 
-std::fstream workload;
-
-flows.resize(taskNum);
-for(int i = 0; i < taskNum; i++){
-  std::cout << "taskNum is : " << taskNum << std::endl;
-  std::string filename = "./workdir/type" + std::to_string(i) + ".txt";
-  workload.open(filename.c_str(), std::fstream::in);
-  if(!workload.is_open()){
-  std::cout << "open file: " << filename << " failed" << std::endl;
-  exit(1);
-}
- std::string line;
- int phase = -1;
- while(std::getline(workload, line)){
- if (line.empty() || line[0] == '#' || line.find("stat")!=string::npos) continue;
- std::stringstream ss(line);
- std::string type_str;
- if(line.find("phase") != std::string::npos) {
- ss >> type_str >> type_str;
- flows[i].emplace_back(std::vector<FlowInput>{});
- phase++;
- continue;
-}
- FlowInput flow;
- ss >> type_str >> type_str;  //jump type
- ss >> type_str >> flow.src;
- ss >> type_str >> flow.port;
- ss >> type_str >> flow.dst;
- ss >> type_str >> flow.dport;
- ss >> type_str >> type_str;  //jump priority
- ss >> type_str >> flow.maxPacketCount;
- flows[i][phase].emplace_back(flow);
-}
- workload.close();
-}
+//std::cout << flows[0].size() << "------------------------------- "  << std::endl;
 
 
-/*
 for(int i = 0; i < flows.size(); i++){
   std::cout << "flow type : " << i << std::endl;
-  for(int j = 0; j < flows[0].size(); j++){
+  for(int j = 0; j < flows[i].size(); j++){
   std::cout << "phase : " << j << std::endl;
-    for(int k = 0; k < flows[0][0].size(); k++){
+    for(int k = 0; k < flows[i][j].size(); k++){
 	std::cout << "flow : " << flows[i][j][k].src  << " " << flows[i][j][k].port 
   << " " << flows[i][j][k].dst << "  " << flows[i][j][k].dport << " " << flows[i][j][k].maxPacketCount 
   << std::endl; 
 } 
 } 
 }
-*/
 
 #endif
 
@@ -1204,8 +1266,8 @@ for(int i = 0; i < flows.size(); i++){
 
 	flow_input.idx = 0;
 	if (flow_num > 0){
-		ReadFlowInput();
-		Simulator::Schedule(Seconds(flow_input.start_time)-Simulator::Now(), ScheduleFlowInputs);
+		// ReadFlowInput();
+		// Simulator::Schedule(Seconds(flow_input.start_time)-Simulator::Now(), ScheduleFlowInputs);
 	}
 	
 #if 1

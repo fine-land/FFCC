@@ -529,4 +529,39 @@ namespace ns3 {
 			m_nextSend = Simulator::Schedule(delta, &QbbNetDevice::DequeueAndTransmit, this);
 		}
 	}
+
+
+	void QbbNetDevice::SendNT(CustomHeader &ch, uint16_t tcd){
+		std::cout << m_node << "准备发送NT报文:" << ch.udp.seq << " 协议号为：" << ch.l3Prot <<std::endl;
+		if (ch.l3Prot != 0x11)
+			return;
+
+		Ptr<Packet> p = Create<Packet>(0);
+		Ipv4Header ipv4h;  // Prepare IPv4 header
+		//ipv4h.SetProtocol(0xFB);
+		ipv4h.SetProtocol(0xFC);  //ack
+		ipv4h.SetSource(Ipv4Address(ch.dip));
+		ipv4h.SetDestination(Ipv4Address(ch.sip));
+		ipv4h.SetPayloadSize(p->GetSize());
+		ipv4h.SetTtl(64);
+		ipv4h.SetIdentification(UniformVariable(0, 65536).GetValue());
+		p->AddHeader(ipv4h);
+		AddHeader(p, 0x800);
+
+		/*
+		TCDTag tcdtag;
+		tcdtag.SetType(tcd);
+		//GetQp ： uint32_t dip, uint16_t sport, uint16_t pg
+		tcdtag.SetDip(ch.dip);
+		tcdtag.SetSport(ch.udp.sport);
+		tcdtag.SetPG(ch.udp.pg);
+		p->AddPacketTag(tcdtag);
+		*/
+		 std::cout << m_node << "正在发送NT报文:" << ch.udp.seq << " 协议号为：" << ch.l3Prot <<std::endl;
+
+		CustomHeader ch22(CustomHeader::L2_Header | CustomHeader::L3_Header | CustomHeader::L4_Header);
+		p->PeekHeader(ch22);
+		SwitchSend(0, p, ch22);
+	}
+
 } // namespace ns3

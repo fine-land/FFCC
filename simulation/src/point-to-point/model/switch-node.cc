@@ -11,6 +11,7 @@
 #include "ppp-header.h"
 #include "ns3/int-header.h"
 #include <cmath>
+#include "mytag.h"
 
 namespace ns3 {
 
@@ -43,7 +44,15 @@ TypeId SwitchNode::GetTypeId (void)
   return tid;
 }
 
-SwitchNode::SwitchNode(){
+SwitchNode::SwitchNode()
+:port2paccTable_(257)
+,Qth_(125000)
+,Qburst_(4000)
+,Bth_(4000)
+,w_(0.9)
+,beta1_(0.05)
+,beta2_(0.1)
+{
 	m_ecmpSeed = m_id;
 	m_node_type = 1;
 	m_mmu = CreateObject<SwitchMmu>();
@@ -57,9 +66,22 @@ SwitchNode::SwitchNode(){
 		m_lastPktSize[i] = m_lastPktTs[i] = 0;
 	for (uint32_t i = 0; i < pCnt; i++)
 		m_u[i] = 0;
+
+
+	port2FlowSet_.resize(pCnt);
+	for(int i = 0; i < pCnt; i++){
+		port2FlowSet_[i] = std::set<AICCFlowKey>();
+	}
+
 }
 
 int SwitchNode::GetOutDev(Ptr<const Packet> p, CustomHeader &ch){
+
+
+
+	
+
+
 	// look up entries
 	auto entry = m_rtTable.find(ch.dip);
 
@@ -105,6 +127,54 @@ void SwitchNode::CheckAndSendResume(uint32_t inDev, uint32_t qIndex){
 
 void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 	int idx = GetOutDev(p, ch);
+
+
+	/*
+		zzh add
+	*/
+	MyTag tag;
+	p->PeekPacketTag(tag);
+	uint32_t sport = tag.GetSport();
+	uint32_t dport = tag.GetDport();
+	PppHeader ppp;
+	Ipv4Header h;
+	p->RemoveHeader(ppp);
+	p->RemoveHeader(h);
+	Ipv4Address sip = h.GetSource();
+	Ipv4Address dip = h.GetDestination();
+	p->AddHeader(h);
+	p->AddHeader(ppp);
+
+	uint32_t sid = AICC_ip_to_node_id(sip);
+	uint32_t did = AICC_ip_to_node_id(dip);
+
+	AICCFlowKey fk{sid, did, sport, dport};
+
+	port2FlowSet_[idx].insert(fk);
+
+	if(port2FlowSet_[idx].size() > tag.GetFlowCount()){
+		p->RemovePacketTag(tag);
+		tag.SetFlowCount(port2FlowSet_[idx].size());
+		p->AddPacketTag(tag);
+		//std::cout << "SwitchNode " << GetId() << " egress port " << idx 
+		//          << " flow count: " << tag.GetFlowCount() << std::endl;
+	}
+
+	
+	uint64_t now = Simulator::Now().GetNanoSeconds();
+	if(now - lastFlowCountUpdateTime_ >= flowCountInterval_){
+		for(int i = 0; i < pCnt; i++){
+			port2FlowSet_[i].clear();
+		}
+		lastFlowCountUpdateTime_ = now;
+	}
+
+
+	/*
+		zzh add end
+	*/
+
+
 	if (idx >= 0){
 		NS_ASSERT_MSG(m_devices[idx]->IsLinkUp(), "The routing table look up should return link that is up");
 
@@ -193,6 +263,54 @@ bool SwitchNode::SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> pack
 }
 
 void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Packet> p){
+
+	/*
+		zzh add
+	*/
+
+	/*
+	MyTag tag;
+	p->PeekPacketTag(tag);
+	uint32_t sport = tag.GetSport();
+	uint32_t dport = tag.GetDport();
+	PppHeader ppp;
+	Ipv4Header h;
+	p->RemoveHeader(ppp);
+	p->RemoveHeader(h);
+	Ipv4Address sip = h.GetSource();
+	Ipv4Address dip = h.GetDestination();
+	p->AddHeader(h);
+	p->AddHeader(ppp);
+
+	uint32_t sid = AICC_ip_to_node_id(sip);
+	uint32_t did = AICC_ip_to_node_id(dip);
+
+	AICCFlowKey fk{sid, did, sport, dport};
+
+	port2FlowSet_[ifIndex].insert(fk);
+
+	if(port2FlowSet_[ifIndex].size() > tag.GetFlowCount()){
+		p->RemovePacketTag(tag);
+		tag.SetFlowCount(port2FlowSet_[ifIndex].size());
+		p->AddPacketTag(tag);
+		std::cout << "SwitchNode " << GetId() << " egress port " << ifIndex 
+		          << " flow count: " << tag.GetFlowCount() << std::endl;
+	}
+
+	
+	uint64_t now = Simulator::Now().GetNanoSeconds();
+	if(now - lastFlowCountUpdateTime_ >= flowCountInterval_){
+		for(int i = 0; i < pCnt; i++){
+			port2FlowSet_[i].clear();
+		}
+		lastFlowCountUpdateTime_ = now;
+	}
+	*/
+
+	/*
+		zzh add end
+	*/
+
 	FlowIdTag t;
 	p->PeekPacketTag(t);
 	if (qIndex != 0){

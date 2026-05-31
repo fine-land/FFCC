@@ -12,13 +12,57 @@
 namespace ns3 {
 
 struct RdmaInterfaceMgr{
-	Ptr<QbbNetDevice> dev;
-	Ptr<RdmaQueuePairGroup> qpGrp;
+        Ptr<QbbNetDevice> dev;
+        Ptr<RdmaQueuePairGroup> qpGrp;
 
-	RdmaInterfaceMgr() : dev(NULL), qpGrp(NULL) {}
-	RdmaInterfaceMgr(Ptr<QbbNetDevice> _dev){
-		dev = _dev;
+        RdmaInterfaceMgr() : dev(NULL), qpGrp(NULL) {}
+        RdmaInterfaceMgr(Ptr<QbbNetDevice> _dev){
+                dev = _dev;
+        }
+};
+
+
+struct FlowKeyType {
+        uint32_t src;
+        uint32_t dst;
+        uint32_t sport;
+        uint32_t dport;
+        bool operator==(const FlowKeyType& o) const {
+            return src == o.src &&
+                dst == o.dst &&
+                sport == o.sport &&
+                dport == o.dport;
+        }
+};
+
+/*
+namespace std{
+    template<>
+    struct hash<ns3::FlowKeyType> {
+        size_t operator()(const ns3::FlowKeyType& k) const {
+            return hash<uint32_t>()(k.src) ^
+                (hash<uint32_t>()(k.dst) << 1) ^
+                (hash<uint32_t>()(k.sport) << 2) ^
+                (hash<uint32_t>()(k.dport) << 3);
+        }
+    };
+}
+*/
+
+class FlowKeyHash{
+public:
+	size_t operator()(const FlowKeyType& k) const {
+		return std::hash<uint32_t>()(k.src) ^
+			(std::hash<uint32_t>()(k.dst) << 1) ^
+			(std::hash<uint32_t>()(k.sport) << 2) ^
+			(std::hash<uint32_t>()(k.dport) << 3);
 	}
+};
+
+struct Group{
+	DataRate rate;
+	uint64_t nextStartTime;
+	uint64_t probeRtt;
 };
 
 class RdmaHw : public Object {
@@ -26,6 +70,8 @@ public:
 
 	static TypeId GetTypeId (void);
 	RdmaHw();
+
+	uint32_t m_flowcount = 0u;
 
 	Ptr<Node> m_node;
 	DataRate m_minRate;		//< Min sending rate
@@ -41,7 +87,8 @@ public:
 	std::unordered_map<uint64_t, Ptr<RdmaQueuePair> > m_qpMap; // mapping from uint64_t to qp
 	std::unordered_map<uint64_t, Ptr<RdmaRxQueuePair> > m_rxQpMap; // mapping from uint64_t to rx qp
 	std::unordered_map<uint32_t, std::vector<int> > m_rtTable; // map from ip address (u32) to possible ECMP port (index of dev)
-
+	// std::unordered_map<uint64_t, double> m_lastSentTime; // map from qp key to last sent time, used in rate limiting
+	std::unordered_map<FlowKeyType, Group, FlowKeyHash> m_lastSendRate;
 	// qp complete callback
 	typedef Callback<void, Ptr<RdmaQueuePair> > QpCompleteCallback;
 	QpCompleteCallback m_qpCompleteCallback;
@@ -150,8 +197,39 @@ public:
 	void SetPintSmplThresh(double p);
 	void HandleAckHpPint(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
 	void UpdateRateHpPint(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch, bool fast_react);
+
+	/*****************
+	 * zzh add
+	 * 所有新增的函数，都以zzh add为注释；都以AICC为前缀命名
+	 *****************/
+	void AICC_handleAck(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
+	void AICC_printRateGbps(Ptr<RdmaQueuePair> qp, uint64_t interval);  //ns
+	void AICC_addQueuePair(uint32_t nic_idx, Ptr<RdmaQueuePair> qp);
+	void AICC_handleAckWrapper(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
+
+	void AICC_test(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
+	
+	uint64_t stop_time = 0;     //需要delay的时间
+	uint64_t communication_start_time_threshold = 0;
+	uint64_t last_received_ack_time = 0;
+	uint32_t phase = 0;
+
+
+	/*
+		RECC 
+		所有函数以RECC开头
+	*/
+	void RECC_ProbePacket(Ptr<RdmaQueuePair> qp);
+
+	void RECC_HandleProbe(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
+	void RECC_HandleAck(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
+
+	void PC4_HandleAck(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
 };
 
 } /* namespace ns3 */
+
+
+
 
 #endif /* RDMA_HW_H */
