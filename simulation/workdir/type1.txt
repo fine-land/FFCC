@@ -1,0 +1,9 @@
+stat rdma operate:
+phase:3000
+Type rdma_send src_node 1 src_port 1000 dst_node 4 dst_port 1000 priority 0 msg_len 100000000
+phase:3000
+Type rdma_send src_node 1 src_port 1000 dst_node 4 dst_port 1000 priority 0 msg_len 100000000
+phase:3000
+Type rdma_send src_node 1 src_port 1000 dst_node 4 dst_port 1000 priority 0 msg_len 100000000
+phase:3000
+Type rdma_send src_node 1 src_port 1000 dst_node 4 dst_port 1000 priority 0 msg_len 100000000
